@@ -1,20 +1,28 @@
 
 import streamlit as st
 import pandas as pd
-import numpy as np
-from sklearn.metrics.pairwise import cosine_similarity
 
-st.set_page_config(page_title="CineMatch", page_icon="🎬", layout="wide")
+st.set_page_config(
+    page_title="CineMatch",
+    page_icon="🎬",
+    layout="wide"
+)
 
 st.title("🎬 CineMatch")
-st.subheader("Your Personal Movie Recommendation Engine")
-st.write("Rate movies you have watched. CineMatch will discover what you might love next!")
+st.subheader("Your Personal Genre-Based Movie Recommender")
+
+st.write(
+    "Tell us which movies you enjoy. "
+    "CineMatch will find other movies with similar genres!"
+)
+
 
 @st.cache_data
 def load_data():
     movies = pd.read_csv("ml-latest-small/movies.csv")
     ratings = pd.read_csv("ml-latest-small/ratings.csv")
     return movies, ratings
+
 
 movies, ratings = load_data()
 
@@ -23,16 +31,27 @@ st.success(f"Database loaded: {len(movies):,} movies")
 if "my_ratings" not in st.session_state:
     st.session_state.my_ratings = {}
 
+
 st.header("⭐ Rate movies you have watched")
 
 movie_titles = sorted(movies["title"].tolist())
 
-selected_movie = st.selectbox("Search for a movie", movie_titles)
-rating = st.slider("Your rating", 1, 5, 5)
+selected_movie = st.selectbox(
+    "Search for a movie",
+    movie_titles
+)
+
+rating = st.slider(
+    "Your rating",
+    1,
+    5,
+    5
+)
 
 if st.button("Add My Rating"):
     st.session_state.my_ratings[selected_movie] = rating
-    st.success(f"Saved your rating for {selected_movie}")
+    st.success(f"You rated {selected_movie}: {rating}/5")
+
 
 st.divider()
 
@@ -41,111 +60,144 @@ st.header("❤️ Your Movie Profile")
 my_ratings = st.session_state.my_ratings
 
 if my_ratings:
+
     profile = pd.DataFrame(
         list(my_ratings.items()),
         columns=["Movie", "Your Rating"]
     )
+
     st.dataframe(profile, use_container_width=True)
 
     if st.button("Get My Recommendations"):
-        # Build user-movie rating matrix
-        rating_matrix = ratings.pivot(
-            index="userId",
-            columns="movieId",
-            values="rating"
-        )
 
-        # Match your rated movies to MovieLens IDs
-        profile_ids = {}
+        # Build your preferred genre profile
+        genre_weights = {}
+
         for title, score in my_ratings.items():
-            match = movies[movies["title"] == title]
-            if not match.empty:
-                profile_ids[match.iloc[0]["movieId"]] = score
 
-        # Find users who rated your movies
-        common_ids = [
-            movie_id for movie_id in profile_ids
-            if movie_id in rating_matrix.columns
-        ]
+            movie = movies[movies["title"] == title]
 
-        if len(common_ids) < 2:
-            st.warning("Please rate at least 2 movies that are also rated in our database.")
+            if movie.empty:
+                continue
+
+            genres = movie.iloc[0]["genres"].split("|")
+
+            # Higher-rated movies influence preferences more
+            weight = max(0.1, score - 2.5)
+
+            for genre in genres:
+                if genre != "(no genres listed)":
+                    genre_weights[genre] = (
+                        genre_weights.get(genre, 0) + weight
+                    )
+
+        if not genre_weights:
+            st.warning("No genres found in your movie profile.")
+
         else:
-            # Compare user ratings with your ratings
-            similarities = {}
 
-            for user_id, row in rating_matrix[common_ids].iterrows():
-                common = row.dropna()
+            total_preference = sum(genre_weights.values())
 
-                if len(common) >= 2:
-                    target = np.array([profile_ids[m] for m in common.index])
-                    actual = common.to_numpy()
+            # Calculate genre match for every candidate
+            recommendations = movies.copy()
 
-                    difference = np.abs(actual - target).mean()
-                    similarity = max(0, 1 - difference / 4)
+            watched_movies = set(my_ratings.keys())
 
-                    if similarity > 0:
-                        similarities[user_id] = similarity
+            recommendations = recommendations[
+                ~recommendations["title"].isin(watched_movies)
+            ].copy()
 
-            similar_users = pd.DataFrame(
-                list(similarities.items()),
-                columns=["userId", "similarity"]
+            movie_stats = ratings.groupby("movieId").agg(
+                average_rating=("rating", "mean"),
+                rating_count=("rating", "count")
+            ).reset_index()
+
+            recommendations = recommendations.merge(
+                movie_stats,
+                on="movieId",
+                how="left"
             )
 
-            if similar_users.empty:
-                st.warning("We couldn't find similar users. Try rating different movies.")
-            else:
-                # Gather their highly rated movies
-                candidates = ratings.merge(
-                    similar_users, on="userId"
-                )
+            recommendations["average_rating"] = (
+                recommendations["average_rating"].fillna(0)
+            )
 
-                candidates = candidates[
-                    (candidates["rating"] >= 4) &
-                    (~candidates["movieId"].isin(profile_ids))
-                ].copy()
+            recommendations["rating_count"] = (
+                recommendations["rating_count"].fillna(0)
+            )
 
-                candidates["weighted_rating"] = (
-                    candidates["rating"] * candidates["similarity"]
-                )
+            def calculate_genre_match(movie_genres):
 
-                recommendations = candidates.groupby("movieId").agg(
-                    supporters=("userId", "nunique"),
-                    weighted_rating=("weighted_rating", "sum"),
-                    total_weight=("similarity", "sum"),
-                    average_rating=("rating", "mean")
-                ).reset_index()
+                genres = movie_genres.split("|")
 
-                recommendations["personal_score"] = (
-                    recommendations["weighted_rating"] /
-                    recommendations["total_weight"]
-                )
-
-                recommendations = recommendations[
-                    recommendations["supporters"] >= 3
+                genres = [
+                    g for g in genres
+                    if g != "(no genres listed)"
                 ]
 
-                recommendations = recommendations.merge(
-                    movies[["movieId", "title", "genres"]],
-                    on="movieId"
+                if not genres:
+                    return 0
+
+                matching_weight = sum(
+                    genre_weights.get(g, 0)
+                    for g in genres
                 )
 
-                recommendations = recommendations.sort_values(
-                    ["personal_score", "supporters"],
-                    ascending=False
+                matched_genres = sum(
+                    1 for g in genres
+                    if g in genre_weights
                 )
 
-                st.divider()
-                st.header("🍿 Your Top 10 Recommendations")
+                coverage = matched_genres / len(genres)
 
-                if recommendations.empty:
-                    st.warning("Not enough supporting ratings yet. Try rating more movies.")
-                else:
-                    for _, movie in recommendations.head(10).iterrows():
-                        st.subheader(movie["title"])
-                        st.write(f"⭐ Predicted score: {movie['personal_score']:.2f}/5")
-                        st.write(f"👥 People supporting this movie: {movie['supporters']}")
-                        st.caption(f"Genres: {movie['genres']}")
-                        st.divider()
+                return (
+                    matching_weight / total_preference
+                ) * coverage * 100
+
+            recommendations["genre_match"] = (
+                recommendations["genres"].apply(
+                    calculate_genre_match
+                )
+            )
+
+            recommendations = recommendations[
+                recommendations["genre_match"] > 0
+            ]
+
+            recommendations = recommendations.sort_values(
+                ["genre_match", "average_rating", "rating_count"],
+                ascending=False
+            )
+
+            st.divider()
+            st.header("🍿 Your Top 10 Genre Matches")
+
+            if recommendations.empty:
+                st.warning("No matching movies found.")
+
+            else:
+
+                for _, movie in recommendations.head(10).iterrows():
+
+                    st.subheader(movie["title"])
+
+                    st.write(
+                        f"🎯 Genre match: "
+                        f"{movie['genre_match']:.1f}%"
+                    )
+
+                    st.write(
+                        f"⭐ MovieLens average rating: "
+                        f"{movie['average_rating']:.2f}/5"
+                    )
+
+                    st.caption(
+                        f"Genres: {movie['genres']}"
+                    )
+
+                    st.divider()
+
 else:
-    st.info("Rate at least two movies to start receiving recommendations!")
+    st.info(
+        "Rate at least one movie to discover similar genres!"
+    )
